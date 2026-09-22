@@ -8,15 +8,18 @@ use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use core::cell::UnsafeCell;
 
 use kernel::{
-    device::Bound,
+    device::{Bound, Core},
+    dma::CoherentAllocation,
     hwrng::{HwRng, HwRngOptions, HwRngRegistration},
     prelude::*,
     sync::Completion,
     virtio::{
         self,
-        virtqueue::{Virtqueue, VirtqueueInfo, Virtqueues},
+        virtqueue::Token,
+        VirtQueue,
+        VirtqueueInfo,
+        Virtqueues,
     },
-    device::Core,
 };
 
 /// Size of the DMA buffer used to receive random bytes from the device.
@@ -44,7 +47,7 @@ struct VirtioRngDriver {
     vqs: Virtqueues,
     #[pin]
     have_data: Completion,
-    data: KBox<[u8; DATA_SIZE]>,
+    data: UnsafeCell<Option<CoherentAllocation<u8>>>,
     data_avail: AtomicU32,
     data_idx: AtomicU32,
     removed: AtomicBool,
@@ -54,6 +57,7 @@ struct VirtioRngDriver {
 impl PinnedDrop for VirtioRngDriver {
     fn drop(self: Pin<&mut Self>) {
         // hwrng is automatically unregistered when dropped.
+        // vqs are automatically freed when dropped.
         pr_info!("rust_virtio_rng: removed\n");
     }
 }
@@ -75,17 +79,38 @@ impl virtio::Driver for VirtioRngDriver {
                 let vqs = vdev.find_vqs(&vqs_info)?;
                 Ok::<_, Error>(vqs)
             },
-            data <- KBox::new([0; DATA_SIZE], GFP_KERNEL)?,
+            data: UnsafeCell::new(None),
         })
     }
 
-    fn init(&self, _vdev: &virtio::Device<Bound>) -> Result {
+    fn init(
+        &self,
+        vdev: &virtio::Device<Bound>,
+    ) -> Result {
+        let data =
+            CoherentAllocation::<u8>::alloc_coherent(
+                vdev.dma_device()?,
+                DATA_SIZE,
+                GFP_KERNEL,
+            )?;
+
+        // SAFETY:
+        // init() runs once before the hwrng is registered and before
+        // the buffer is exposed to the device.
+        unsafe {
+            *self.data.get() = Some(data);
+        }
+
+        self.request_entropy()?;
+
         pr_info!("rust_virtio_rng: ready\n");
+
         Ok(())
     }
 
     fn scan(_dev: &virtio::Device<Bound>, this: Pin<&Self>) {
         pr_info!("rust_virtio_rng: scan\n");
+
         let opts = HwRngOptions {
             name: c"virtio_rng",
             quality: 1024,
@@ -101,9 +126,6 @@ impl virtio::Driver for VirtioRngDriver {
                 unsafe { *this.hwrng.get() = Some(reg); }
 
                 pr_info!("rust_virtio_rng: hwrng registered\n");
-                if let Err(e) = this.get_ref().request_entropy() {
-                    pr_err!("rust_virtio_rng: request_entropy failed: {e:?}\n");
-                }
             }
             Err(e) => pr_err!("rust_virtio_rng: hwrng_register failed: {e:?}\n"),
         }
@@ -123,33 +145,50 @@ impl virtio::Driver for VirtioRngDriver {
 
 impl VirtioRngDriver {
     /// Get a reference to the input virtqueue.
-    fn vq(&self) -> &Virtqueue {
-        // SAFETY: find_vqs returned at least one virtqueue.
-        unsafe { self.vqs[0].as_ref() }
+    #[inline]
+    fn vq(&self) -> &VirtQueue {
+        &self.vqs[0]
+    }
+
+    /// Returns the persistent DMA buffer.
+    fn data(&self) -> Result<&CoherentAllocation<u8>> {
+        unsafe {
+            (&*self.data.get())
+                .as_ref()
+                .ok_or(ENODEV)
+        }
     }
 
     /// Submit a buffer to the virtqueue to receive random bytes.
     fn request_entropy(&self) -> Result {
         pr_info!("rust_virtio_rng: request_entropy\n");
 
+        let data = self.data()?;
+
         self.have_data.reinit();
         self.data_idx.store(0, Ordering::Release);
 
-        // SAFETY: `data` buffer lives in the struct and remains valid
-        // until get_buf returns it. We use self as token.
-        let buf_ptr = self.data.as_ptr() as *mut u8;
-        let ret = unsafe {
+        let token = Token::new(0);
+
+        // SAFETY:
+        // - `data` is a persistent coherent DMA allocation.
+        // - its DMA mapping remains valid until driver teardown.
+        // - this buffer is not reused by the CPU as a DMA target until
+        //   get_buf() has returned the request.
+        unsafe {
             self.vq().add_inbuf(
-                buf_ptr,
-                DATA_SIZE,
-                self as *const Self as *mut core::ffi::c_void,
-                GFP_KERNEL,
-            )
-        };
-        pr_info!("rust_virtio_rng: after add_inbuf ret={:?}\n", ret);
-        ret?;
-        self.vq().kick();
-        pr_info!("rust_virtio_rng: request_entropy completed + device kicked\n");
+                data.dma_handle(),
+                DATA_SIZE as u32,
+                token,
+            )?;
+        }
+
+        pr_info!("rust_virtio_rng: after add_inbuf\n");
+        if !self.vq().kick() {
+            pr_err!("rust_virtio_rng: virtqueue kick failed\n");
+            return Err(EIO);
+        }
+        pr_info!("rust_virtio_rng: device kicked\n");
         Ok(())
     }
 
@@ -164,8 +203,34 @@ impl VirtioRngDriver {
         let remaining = (avail - idx) as usize;
         let n = remaining.min(buf.len());
 
-        let src = &self.data[idx as usize..idx as usize + n];
-        buf[..n].copy_from_slice(src);
+        let Ok(data) = self.data() else {
+            return 0;
+        };
+
+        /*
+         * Keep the CPU reference to DMA memory in a limited scope.
+         *
+         * At this point get_buf() has already reclaimed the request,
+         * therefore the device no longer owns this descriptor/buffer.
+         */
+        {
+            // SAFETY:
+            // `get_buf()` has already returned this request, therefore the
+            // device no longer accesses the completed buffer while this slice
+            // is live. The buffer is requeued only after this scope ends.
+            let src = match unsafe {
+                data.as_slice(idx, n)
+            } {
+                Ok(src) => src,
+                Err(_) => return 0,
+            };
+
+            buf[..n].copy_from_slice(src);
+        }
+
+        for i in 0..n {
+            pr_info!("copy_data byte[{}] = {:02x}\n", i, buf[i]);
+        }
 
         let new_idx = idx + n as usize;
         self.data_idx.store(new_idx as u32, Ordering::Release);
@@ -213,33 +278,44 @@ impl HwRng for VirtioRngDriver {
     }
 }
 
-unsafe extern "C" fn vq_callback(vq: *mut kernel::bindings::virtqueue) {
+fn vq_callback(vq: &VirtQueue) {
     pr_info!("rust_virtio_rng: callback\n");
-    // SAFETY: `vq` is provided by the virtio bus and is valid for the
-    // duration of this callback.
-    let vq = unsafe { Virtqueue::from_raw(vq) };
 
-    let dev: &virtio::Device<Bound> = match vq.dev() {
-        Ok(dev) => dev,
-        Err(_) => return,
-    };
+    let dev = vq.dev();
 
-    let data = match dev.as_ref().drvdata::<VirtioRngDriver>() {
-        Ok(data) => data,
-        Err(_) => return,
-    };
+    let data =
+        match dev
+            .as_ref()
+            .drvdata::<VirtioRngDriver>()
+        {
+            Ok(data) => data,
+            Err(_) => return,
+        };
 
-    // Get the buffer back from the virtqueue and store the length.
-    if let Some((_, len)) = vq.get_buf() {
-        let len = len.min(DATA_SIZE as u32);
+    let len = match vq.get_buf() {
+        Ok(Some((_token, len))) => len,
 
-        data.data_avail.store(len, Ordering::Release);
+        Ok(None) => return,
 
-        pr_info!("virtio_rng: received {} bytes\n", len);
-        for i in 0..len as usize {
-            pr_info!("byte[{}] = {:02x}\n", i, data.data[i]);
+        Err(e) => {
+            pr_err!(
+                "rust_virtio_rng: get_buf failed: {e:?}\n"
+            );
+            return;
         }
+    };
 
-        data.have_data.complete();
-    }
+    let len = len.min(DATA_SIZE as u32);
+
+    data.data_avail.store(
+        len,
+        Ordering::Release,
+    );
+
+    pr_info!(
+        "rust_virtio_rng: received {} bytes\n",
+        len,
+    );
+
+    data.have_data.complete();
 }
